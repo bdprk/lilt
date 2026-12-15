@@ -135,16 +135,17 @@ type Client struct {
 	opts Options
 	http *http.Client
 
-	mu       sync.Mutex
-	write    sync.Mutex
-	conn     *websocket.Conn
-	online   bool
-	closed   bool
-	offsetMs int64
-	bestRTT  time.Duration
-	clockAt  time.Time
-	pings    map[int64]time.Time
-	pingSeq  int64
+	mu         sync.Mutex
+	write      sync.Mutex
+	conn       *websocket.Conn
+	online     bool
+	closed     bool
+	offsetMs   int64
+	bestRTT    time.Duration
+	clockAt    time.Time
+	clockSamples []clockSample
+	pings      map[int64]time.Time
+	pingSeq    int64
 	// heartbeat is how often this member pings the room, and lastPing is
 	// when it last did. The room sets the beat (QQ 音乐's
 	// heartBeatInterval); until it does, fifteen seconds is the default
@@ -559,7 +560,20 @@ func (c *Client) pingLoop(ctx context.Context, conn *websocket.Conn) {
 	// quicker beat is obeyed without rebuilding the connection.
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
-	c.sendPing()
+	// Warm up clock estimation with 3 quick samples so offset converges
+	// immediately instead of waiting for a full heartbeat cycle.
+	for i := 0; i < 3; i++ {
+		if i > 0 && !wait(ctx, 500*time.Millisecond) {
+			return
+		}
+		c.mu.Lock()
+		current := c.conn == conn
+		c.mu.Unlock()
+		if !current {
+			return
+		}
+		c.sendPing()
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -625,6 +639,17 @@ func (c *Client) noteServerTime(serverTime int64) {
 	c.mu.Unlock()
 }
 
+type clockSample struct {
+	offsetMs int64
+	rtt      time.Duration
+	at       time.Time
+}
+
+const (
+	clockSampleWindow = 6
+	clockSampleMaxAge = 3 * time.Minute
+)
+
 func (c *Client) notePong(id int64, serverTime int64) {
 	c.mu.Lock()
 	sent, ok := c.pings[id]
@@ -642,15 +667,32 @@ func (c *Client) notePong(id int64, serverTime int64) {
 	}
 	offset := serverTime - (sent.UnixMilli()+now.UnixMilli())/2
 	c.mu.Lock()
-	if c.bestRTT == 0 || rtt <= c.bestRTT || now.Sub(c.clockAt) > 2*time.Minute {
-		c.offsetMs, c.bestRTT, c.clockAt = offset, rtt, now
+	cutoff := now.Add(-clockSampleMaxAge)
+	kept := c.clockSamples[:0]
+	for _, s := range c.clockSamples {
+		if s.at.After(cutoff) {
+			kept = append(kept, s)
+		}
 	}
+	kept = append(kept, clockSample{offsetMs: offset, rtt: rtt, at: now})
+	if len(kept) > clockSampleWindow {
+		kept = kept[len(kept)-clockSampleWindow:]
+	}
+	c.clockSamples = kept
+	best := c.clockSamples[0]
+	for _, s := range c.clockSamples[1:] {
+		if s.rtt <= best.rtt {
+			best = s
+		}
+	}
+	c.offsetMs, c.bestRTT, c.clockAt = best.offsetMs, best.rtt, best.at
 	c.mu.Unlock()
 }
 
 func (c *Client) resetClock() {
 	c.mu.Lock()
 	c.offsetMs, c.bestRTT, c.clockAt = 0, 0, time.Time{}
+	c.clockSamples = nil
 	c.pings = map[int64]time.Time{}
 	c.mu.Unlock()
 }

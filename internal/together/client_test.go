@@ -370,3 +370,21 @@ func TestHeartbeatFollowsTheRoomWithinBounds(t *testing.T) {
 		t.Fatalf("beat = %v, want it held at %v", c.heartbeat, MaxHeartbeat)
 	}
 }
+
+func TestClockWindowRejectsHighRTTSpike(t *testing.T) {
+	c := New(Options{Relay: "http://127.0.0.1:1"})
+	now := time.Now()
+	// 1) Good sample: RTT 40ms, true server offset +1000ms.
+	c.pings[1] = now.Add(-40 * time.Millisecond)
+	c.notePong(1, now.UnixMilli()+980)
+	baseOffset := c.offsetMs
+
+	// 2) Severe network spike: RTT 2000ms, skewed server timestamp by +900ms.
+	c.pings[2] = now.Add(-2000 * time.Millisecond)
+	c.notePong(2, now.UnixMilli()+1900)
+
+	if c.offsetMs != baseOffset {
+		t.Fatalf("high RTT spike polluted clock offset: got %dms, want %dms", c.offsetMs, baseOffset)
+	}
+	t.Logf("clock offset held at %dms despite 2000ms RTT spike (bestRTT=%v)", c.offsetMs, c.bestRTT)
+}

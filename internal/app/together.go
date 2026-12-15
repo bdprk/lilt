@@ -147,6 +147,11 @@ type togetherState struct {
 	joinCode  string
 	chatDraft string
 	seenErr   string
+	// adopt is the song this member chose outside the desk, which the room
+	// is turning into a request: the click becomes a song the room plays
+	// rather than a click that changes nothing.
+	adopt   int64
+	adoptAt time.Time
 	// entryNote is what the way into a room has to say: a saved relay, a
 	// room just left. entryRetry remembers whether retrying means opening
 	// a room or joining one.
@@ -165,7 +170,7 @@ type togetherState struct {
 	queueList   ui.ListState
 	// deskTab is the desk's tab: the room's requests, or the host's queue.
 	deskTab     int
-	lastSeek    time.Time
+	sync        together.Syncer
 	lastTrack   int64
 	sharedKey   string
 	sharedParts map[string]*togetherShareBuffer
@@ -312,10 +317,12 @@ func (a *app) togetherConnect(code, hostKey string) {
 	st.sharedURL, st.queueSig = "", ""
 	st.requestQuery, st.requestResults, st.requestErr = "", nil, ""
 	st.note, st.noteAt, st.noteWarn, st.noteWake = "", time.Time{}, false, time.Time{}
+	st.adopt, st.adoptAt = 0, time.Time{}
 	st.summary = nil
 	st.heard, st.heardFrom = nil, time.Time{}
 	st.txAt, st.shareAt = time.Time{}, nil
 	st.roomShuffle = false
+	st.sync.Reset()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	st.cancel = cancel
@@ -491,7 +498,9 @@ func (a *app) togetherLeave(announce bool) {
 	st.sharedURL, st.queueSig = "", ""
 	st.requestQuery, st.requestResults, st.requestErr = "", nil, ""
 	st.txAt, st.shareAt, st.heard, st.heardFrom = time.Time{}, nil, nil, time.Time{}
+	st.adopt, st.adoptAt = 0, time.Time{}
 	st.roomShuffle = false
+	st.sync.Reset()
 	if announce {
 		a.redraw()
 	}
@@ -569,6 +578,79 @@ func (a *app) togetherHeardPlayback(pb *together.Playback) {
 		return
 	}
 	a.togetherHeard(pb.Track.ID, pb.Track.Name)
+}
+
+// togetherBlockedChoice is a song the listener chose in the app while a room
+// holds the queue. QQ 音乐 lets either listener ask for a song from anywhere
+// in the app; the desk is one way to do it, not the only one. So the click
+// becomes a request the room plays at once, instead of a click that leaves
+// the song where it was and the listener wondering.
+func (a *app) togetherBlockedChoice(what string, tracks []qqmusic.Track, at int) {
+	st := &a.together
+	if !st.joined || st.host || a.pl == nil || len(tracks) == 0 {
+		return
+	}
+	if at < 0 || at >= len(tracks) {
+		at = 0
+	}
+	a.togetherAdopt(tracks[at])
+}
+
+// togetherAdopt asks the room to play a song this member chose. A relay that
+// knows the desk takes the request and hands it to the host's queue; an
+// older one has no desk of its own, so the song plays here and the room
+// follows this member's anchor, which is how it synced before.
+func (a *app) togetherAdopt(tr qqmusic.Track) {
+	st := &a.together
+	if !st.joined || st.client == nil || a.pl == nil || tr.ID == 0 {
+		return
+	}
+	if len(st.pending) >= 20 {
+		a.togetherNote("点歌台已经满了，等几首被播放或移除")
+		return
+	}
+	client := st.client
+	if st.hasFeature("desk") {
+		st.adopt, st.adoptAt = tr.ID, time.Now()
+		track := *togetherTrack(tr)
+		go func() { _ = client.AddPending(track) }()
+		a.togetherNote("已点歌：「" + tr.Name + "」，房主那边马上放")
+		return
+	}
+	st.applying = true
+	a.pl.ClearErr()
+	a.pl.PlayQueue([]qqmusic.Track{tr}, 0)
+	st.applying = false
+	st.sync.ClearSeek()
+	a.togetherPublish(true)
+	a.togetherNote("正在放：「" + tr.Name + "」")
+}
+
+// togetherTakeAdopted asks the room to play the request this member's chosen
+// song became, as soon as the room names it. The desk removes it from the
+// list when it plays, so a request that never lands stays there to be
+// pressed by hand.
+func (a *app) togetherTakeAdopted() {
+	st := &a.together
+	if st.adopt == 0 || st.client == nil {
+		return
+	}
+	if time.Since(st.adoptAt) > 10*time.Second {
+		st.adopt = 0
+		return
+	}
+	id := ""
+	for _, p := range st.pending {
+		if p.Track.ID == st.adopt && p.By == st.selfID {
+			id = p.ID
+		}
+	}
+	if id == "" {
+		return
+	}
+	st.adopt = 0
+	client := st.client
+	go func() { _ = client.PlayPending(id) }()
 }
 
 // togetherPoint says a song was asked for, on the desk rather than over the
@@ -705,7 +787,9 @@ func (a *app) togetherEvent(ev together.Event) {
 	case together.EventPlayback:
 		st.playback = ev.Playback
 		a.togetherHeardPlayback(ev.Playback)
-		a.togetherFollow(time.Now())
+		if !st.sync.ConsumeOwnEcho(ev.Playback, time.Now()) {
+			a.togetherFollow(time.Now())
+		}
 		a.togetherCheckPermission()
 	case together.EventStreamRequest:
 		// Another member cannot play the room's track: hand over the link
@@ -729,6 +813,7 @@ func (a *app) togetherEvent(ev together.Event) {
 		}
 	case together.EventPending:
 		st.pending = ev.Pending
+		a.togetherTakeAdopted()
 	case together.EventQueue:
 		st.queue = ev.Queue
 		a.togetherFollowMode()
@@ -868,6 +953,7 @@ func (a *app) togetherPublish(force bool) {
 	st.lastPublish, st.lastPlaying, st.lastPos, st.lastPosAt, st.lastTrack = now, playing, pos, now, id
 	a.togetherHeard(id, roomTrackName(track))
 	pb := together.Playback{Track: track, Playing: playing, PositionMs: pos.Milliseconds()}
+	st.sync.NotePublished(pb, now)
 	client := st.client
 	go func() { _ = client.Publish(pb) }()
 	if !st.host {
@@ -1002,7 +1088,7 @@ func (st *togetherState) publishDue(id int64, playing bool, pos time.Duration, n
 	if id != st.lastTrack || playing != st.lastPlaying {
 		return true
 	}
-	if now.Sub(st.lastPublish) >= 4*time.Second {
+	if now.Sub(st.lastPublish) >= 15*time.Second {
 		return true
 	}
 	want := st.lastPos
@@ -1025,7 +1111,7 @@ func (a *app) togetherFollow(now time.Time) {
 	if cur := a.pl.Current(); cur != nil {
 		local.TrackID = cur.ID
 	}
-	step := together.Plan(st.playback, local, st.client.ServerNow(), now, st.lastSeek)
+	step := st.sync.Follow(st.playback, local, st.client.ServerNow(), now)
 	if a.pl.Err() != "" && !togetherRetryable(a.pl.Err()) {
 		// A track this account may not play stays that way until the
 		// room's link arrives: pressing play again every second would
@@ -1038,7 +1124,6 @@ func (a *app) togetherFollow(now time.Time) {
 	st.applying = true
 	defer func() { st.applying = false }()
 	if step.Reload {
-		st.lastSeek = time.Time{}
 		a.pl.ClearErr()
 		tracks := []qqmusic.Track{qqmusicTrack(*st.playback.Track)}
 		start := 0
@@ -1055,7 +1140,7 @@ func (a *app) togetherFollow(now time.Time) {
 		// a correction to wait out, so the first frame after loading may
 		// correct the drift at once.
 		if !a.pl.Loading() {
-			st.lastSeek = now
+			st.sync.MarkSeek(now)
 		}
 	}
 	if step.SetPlaying != nil && a.pl.Playing() != *step.SetPlaying {
@@ -1491,7 +1576,7 @@ func (a *app) togetherPlayQueueAt(i int) {
 	a.pl.ClearErr()
 	a.pl.PlayQueue(queue, i)
 	st.applying = false
-	st.lastSeek = time.Time{}
+	st.sync.ClearSeek()
 	a.togetherPublish(true)
 	a.redraw()
 }
@@ -1539,7 +1624,7 @@ func (a *app) togetherPlayPending(p together.Pending) {
 		a.pl.PlayQueue([]qqmusic.Track{track}, 0)
 	}
 	st.applying = false
-	st.lastSeek = time.Time{}
+	st.sync.ClearSeek()
 	a.togetherPublish(true)
 	if st.host || p.By == st.selfID {
 		go func() { _ = client.RemovePending(p.ID) }()
@@ -1563,7 +1648,7 @@ func (a *app) togetherPlayRequested(t together.Track) {
 		a.pl.Next()
 	}
 	st.applying = false
-	st.lastSeek = time.Time{}
+	st.sync.ClearSeek()
 	a.togetherPublish(true)
 }
 

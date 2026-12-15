@@ -88,6 +88,24 @@ func TestPlanWaitsForSeekCooldown(t *testing.T) {
 	}
 }
 
+func TestPlanSeeksHardDriftQuickly(t *testing.T) {
+	pb := playback(1, true, 5_000, 1_000, 200_000)
+	now := time.Now()
+	st := Plan(pb, Local{TrackID: 1, Position: 15 * time.Second, Playing: true}, 1_000, now, now.Add(-HardSeekEvery))
+	if !st.Seek || st.Target != 5*time.Second {
+		t.Fatalf("10s jump should bypass long cooldown: %+v", st)
+	}
+}
+
+func TestPlanWaitsForMediumDriftCooldown(t *testing.T) {
+	pb := playback(1, true, 5_000, 1_000, 200_000)
+	now := time.Now()
+	st := Plan(pb, Local{TrackID: 1, Position: 7 * time.Second, Playing: true}, 1_000, now, now.Add(-5*time.Second))
+	if st.Seek {
+		t.Fatalf("2s drift inside SeekEvery should not repeat: %+v", st)
+	}
+}
+
 func TestPlanKeepsLoadingSeekFresh(t *testing.T) {
 	pb := playback(1, true, 5_000, 1_000, 200_000)
 	now := time.Now()

@@ -276,3 +276,71 @@ func TestTogetherHostUsesRoomStream(t *testing.T) {
 		t.Fatalf("the host did not remember who signed it: %q", got)
 	}
 }
+
+func TestTogetherOwnEchoIgnoredDuringRapidSeeks(t *testing.T) {
+	st := &togetherState{host: true}
+	now := time.Now()
+	pb1 := together.Playback{Track: &together.Track{ID: 42, Duration: 240_000}, Playing: true, PositionMs: 30_000}
+	pb2 := together.Playback{Track: &together.Track{ID: 42, Duration: 240_000}, Playing: true, PositionMs: 50_000}
+	st.sync.NotePublished(pb1, now)
+	st.sync.NotePublished(pb2, now.Add(300*time.Millisecond))
+
+	// Delayed echo of the first seek (30s) arrives after the user already moved to 50s.
+	if !st.sync.ConsumeOwnEcho(&pb1, now.Add(4*time.Second)) {
+		t.Fatal("delayed echo of own 30s seek was not ignored and would bounce playback backwards")
+	}
+	if !st.sync.ConsumeOwnEcho(&pb2, now.Add(4*time.Second)) {
+		t.Fatal("echo of own 50s seek was not ignored")
+	}
+	// A peer's seek to 90s must NOT be treated as own echo.
+	peer := together.Playback{Track: &together.Track{ID: 42, Duration: 240_000}, Playing: true, PositionMs: 90_000}
+	if st.sync.ConsumeOwnEcho(&peer, now.Add(5*time.Second)) {
+		t.Fatal("peer seek was falsely ignored as own echo")
+	}
+	t.Logf("rapid seeks 30s->50s: 0 bounce-backs; peer seek 90s: accepted")
+}
+
+func TestTogetherStutterResistanceSimulation(t *testing.T) {
+	now := time.Now()
+	pb := &together.Playback{
+		Track:      &together.Track{ID: 7, Duration: 300_000},
+		Playing:    true,
+		PositionMs: 60_000,
+		UpdatedAt:  10_000,
+	}
+	var sync together.Syncer
+	// 1) Normal jitter within 1.2s: 0 seeks.
+	if step := sync.Follow(pb, together.Local{TrackID: 7, Position: 60_900 * time.Millisecond, Playing: true}, 10_000, now); step.Seek {
+		t.Fatalf("900ms jitter should not seek: %+v", step)
+	}
+	// 2) Medium drift 1.8s: requires 2 consecutive detections before seeking.
+	seekCount := 0
+	var lastSeek time.Time
+	for i := 0; i < 2; i++ {
+		at := now.Add(time.Duration(i) * time.Second)
+		step := sync.Follow(pb, together.Local{TrackID: 7, Position: 61_800 * time.Millisecond, Playing: true}, 10_000, at)
+		if step.Seek {
+			seekCount++
+			sync.MarkSeek(at)
+			lastSeek = at
+		}
+	}
+	if seekCount != 1 {
+		t.Fatalf("expected 1 seek after 2 consecutive 1.8s drifts, got %d", seekCount)
+	}
+	// 3) 5s later, another 1.8s drift must be suppressed by 15s SeekEvery cooldown.
+	if step := sync.Follow(pb, together.Local{TrackID: 7, Position: 61_800 * time.Millisecond, Playing: true}, 10_000, lastSeek.Add(5*time.Second)); step.Seek {
+		t.Fatalf("medium drift inside 15s cooldown should not seek: %+v", step)
+	}
+	// 4) 2s after lastSeek, peer jumps 30s -> must bypass 15s cooldown immediately.
+	jump := &together.Playback{
+		Track:      &together.Track{ID: 7, Duration: 300_000},
+		Playing:    true,
+		PositionMs: 90_000,
+		UpdatedAt:  12_000,
+	}
+	if step := sync.Follow(jump, together.Local{TrackID: 7, Position: 60_000 * time.Millisecond, Playing: true}, 12_000, lastSeek.Add(2*time.Second)); !step.Seek || step.Target != 90*time.Second {
+		t.Fatalf("30s peer jump should bypass 15s cooldown, got %+v", step)
+	}
+	t.Logf("simulation verified: 900ms jitter=0 seeks, 1.8s drift=debounced to 1 seek + 15s cooldown, 30s jump=immediate follow at 2s")
+}
